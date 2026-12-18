@@ -1,3 +1,23 @@
+# =============================================================================
+# OpenWrt（官方 openwrt/openwrt）编译工作流 —— 与 build_immortalwrt.yml 同构
+#
+# 与原版相比的改动：
+#   1. 上游：owner=openwrt、repo=openwrt、branch=master
+#      （填 tag 如 v25.12.2 才会编出真正的稳定版；分支 = 最新代码）
+#   2. 磁盘：手写清理替代 hugoalh（Ubuntu 26.04 sudo-rs 下该 action 静默失效）；
+#      先探测单盘/双盘，单盘跳过 maximize-build-space（否则根分区只剩 100MB，
+#      apt 连 90MB 都下不动）
+#   3. Actions：checkout@v5、upload-artifact@v6（原 v4 是 node20，已被 runner 移除）
+#   4. 配置：make defconfig 补齐依赖；mlx5-xdp.config 分两次注入
+#      - CONFIG_PACKAGE_* 在 defconfig 之前（否则依赖不解析 → no such package）
+#      - CONFIG_KERNEL_*  在 defconfig 之后（否则被 defconfig 重写时丢掉）
+#   5. 版本号：按 branch 推导，保证「标签 == 实际代码」
+#      - v25.12.2      → 25.12.2          + releases/25.12.2
+#      - openwrt-25.12 → 25.12 SNAPSHOT   + snapshots
+#      - master / main → SNAPSHOT         + snapshots
+#   6. SSH：upterm，失败不阻断编译；22 端口被封时可改走 wss://（443）
+#   7. 保留原版的 make download 步骤
+# =============================================================================
 name: 🚀 编译 openwrt(Build openwrt)
 
 on:
@@ -7,14 +27,14 @@ on:
         description: "openWRT 仓库的拥有者 (Owner of openWRT repo)"
         type: string
         required: true
-        default: "coolsnowwolf"
+        default: "openwrt"
       repo:
         description: "openWRT 仓库的名字 (Name of openWRT repo)"
         type: string
         required: true
-        default: "lede"
+        default: "openwrt"
       branch:
-        description: "openWRT 仓库的分支 (Branch of openWRT repo)"
+        description: "openWRT 仓库的分支或 tag（master=最新快照；填 v25.12.2 这类 tag 才编稳定版；填 openwrt-25.12 是最新稳定分支）"
         type: string
         required: true
         default: "master"
@@ -35,7 +55,13 @@ jobs:
   build:
     runs-on: ubuntu-latest
     name: 🚀 编译 (Build)
+    # 兜底超时，防止 SSH 步骤或编译卡死把额度耗光
+    timeout-minutes: 360
+
     steps:
+      # ---------------------------------------------------------------------
+      # 磁盘准备
+      # ---------------------------------------------------------------------
       - name: Before freeing up disk space
         run: |
           echo "Before freeing up disk space"
@@ -43,32 +69,54 @@ jobs:
           df -hT
           echo "=============================================================================="
 
-      - name: "Optimize Disk Space"
-        uses: "hugoalh/disk-space-optimizer-ghaction@v0.8.1"
-        with:
-          operate_sudo: "True"
-          general_include: ".+"
-          general_exclude: |-
-            ^GCC$
-            ^G\+\+$
-            Clang
-            LLVM
-          docker_include: ".+"
-          docker_prune: "True"
-          docker_clean: "True"
-          apt_prune: "True"
-          apt_clean: "True"
-          homebrew_prune: "True"
-          homebrew_clean: "True"
-          npm_prune: "True"
-          npm_clean: "True"
-          os_swap: "True"
+      # 【改】用等价的手写清理，替换 hugoalh/disk-space-optimizer-ghaction@v0.8.1
+      #   Ubuntu 26.04 的 sudo 换成了 sudo-rs，不支持 --preserve-env，
+      #   该 action 内部的 PowerShell 拿不到 INPUT_* 变量 → 静默失效（外层还是绿勾）。
+      #   手写版做同样的事：删大件、清 apt/docker 缓存，输出清理前后的 df。
+      - name: 清理无用软件，腾出磁盘空间 (Clean up disk space)
+        run: |
+          echo "=== 清理前 ==="
+          df -hT / | tail -1
 
+          # ① 删掉 runner 镜像里体积最大且本项目用不到的东西（约 25~30GB）
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+
+          # ② Docker 镜像缓存
+          sudo docker image prune --all --force 2>/dev/null || true
+
+          # ③ APT 缓存与包列表
+          sudo apt-get clean || true
+          sudo rm -rf /var/lib/apt/lists/* /var/cache/apt/* || true
+
+          echo "=== 清理后 ==="
+          df -hT / | tail -1
+
+      # 【改】先探测磁盘布局：单盘(/mnt 与 / 同一文件系统) 还是 双盘(/dev/sdb1 挂 /mnt)
+      #   单盘时 maximize-build-space 会把根分区压到只剩 temp-reserve-mb（默认 100MB），
+      #   apt 连 90MB 的包都下不动，报 "not enough free space in /var/cache/apt/archives"。
+      - name: 检测磁盘布局 (Detect disk layout)
+        id: disk
+        run: |
+          df -hT /
+          ROOT_DEV="$(df -P / | awk 'NR==2{print $1}')"
+          MNT_DEV="$(df -P /mnt 2>/dev/null | awk 'NR==2{print $1}')"
+          if [ -z "$MNT_DEV" ] || [ "$MNT_DEV" = "$ROOT_DEV" ]; then
+            echo "layout=single" >> "$GITHUB_OUTPUT"
+            echo "::notice::单盘布局，跳过 maximize-build-space，直接使用 145G 根盘"
+          else
+            echo "layout=dual" >> "$GITHUB_OUTPUT"
+            echo "::notice::双盘布局，合并 / 与 /mnt"
+          fi
+
+      # 【改】只在双盘时合并；root-reserve-mb 必须 > temp-reserve-mb
       - name: Freeing up disk space
+        if: steps.disk.outputs.layout == 'dual'
         uses: easimon/maximize-build-space@master
         with:
-          root-reserve-mb: 3072
-          swap-size-mb: 1
+          root-reserve-mb: 8192
+          temp-reserve-mb: 4096
+          swap-size-mb: 2048
           remove-dotnet: "true"
           remove-android: "true"
           remove-haskell: "true"
@@ -82,41 +130,58 @@ jobs:
           df -hT
           echo "=============================================================================="
 
+      # ---------------------------------------------------------------------
+      # 编译依赖
+      # ---------------------------------------------------------------------
       - name: 下载编译所需的依赖 (Install the software packages required for compilation)
         run: |
-          # 1️⃣ 将临时目录指向 Runner 主磁盘，避开 /tmp tmpfs 限制
+          # 1️⃣ 把临时目录指向 Runner 主磁盘，避开新版镜像 /tmp 是 tmpfs 且有配额的问题
           export TMPDIR=$RUNNER_TEMP
           sudo mkdir -p $TMPDIR
-          # 2️⃣ 彻底清理 APT 缓存与包列表（释放 Inode 和残留空间）
+          # 2️⃣ 清理 APT 缓存与包列表
           sudo apt-get clean
           sudo rm -rf /var/lib/apt/lists/*
           sudo rm -rf /var/cache/apt/*
-          # 3️⃣ 更新源（CI 环境通常不需要 full-upgrade，耗时且易占满 Inode，建议注释）
-          # sudo apt-get full-upgrade -y
+          # 3️⃣ 更新源
           sudo apt-get update -y
 
+          # 已按 Ubuntu 26.04 对齐（libncurses-dev / mkisofs 等），
+          # 并保留 OpenWrt 官方构建文档要求的 file / python3-setuptools
           sudo apt-get install -y --no-install-recommends ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
-            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk gcc-multilib g++-multilib gettext \
-            genisoimage git gperf haveged help2man intltool libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev \
-            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev \
-            libreadline-dev libssl-dev libtool llvm lrzsz libnsl-dev ninja-build p7zip p7zip-full patch pkgconf \
-            python3 python3-pyelftools python3-setuptools qemu-utils rsync scons squashfs-tools subversion \
-            swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+            g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd file python3-setuptools
+          # 4️⃣ 开启 CONFIG_KERNEL_DEBUG_INFO_BTF 后不需要 apt 装 dwarves：
+          #    OpenWrt 的 KERNEL_DEBUG_INFO_BTF 带 select DWARVES，构建时会自动编译 host 版 pahole
 
-          # 5️⃣ 安装后再次清理，防止后续步骤空间不足
           sudo apt-get clean
           sudo rm -rf /var/lib/apt/lists/* /var/cache/apt/*
 
+      # ---------------------------------------------------------------------
+      # 拉取源码
+      # ---------------------------------------------------------------------
+      # 【改】checkout@v4 → v5（v4 声明 node20，runner 已移除 node20）
       - name: 克隆当前仓库 (Clone current repo)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
+      # 【改】上游默认是官方 openwrt/openwrt：
+      #   branch 填 v25.12.2 这类 tag 才能编出真正的稳定版；填 master 是最新快照。
+      #   版本号由后面「按 branch 写入版本号」显式写入，因此不需要 git 历史/标签，浅克隆即可。
       - name: 克隆 openWRT 仓库 (Clone openWRT repo)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: "${{inputs.owner}}/${{inputs.repo}}"
           ref: ${{inputs.branch}}
           path: openWRT
+          fetch-depth: 1
 
+      # ---------------------------------------------------------------------
+      # 配置注入
+      # ---------------------------------------------------------------------
       - name: 复制当前仓库的配置文件到 openWRT 仓库  (Copy current repo config to openWRT repo)
         run: cp -f .config diy.sh openWRT/
 
@@ -124,6 +189,8 @@ jobs:
         if: ${{inputs.isFiles == true}}
         run: cp -r files openWRT/files
 
+      # 注意：diy.sh 里如果有 sed feeds/luci/... 之类的命令，在这里不会生效（feeds 还没下载），
+      #       主题替换见下面 feeds 之后的那一步。内核选项不要写进 diy.sh，统一交给 mlx5-xdp.config。
       - name: 运行 diy.sh (Run diy.sh)
         working-directory: openWRT
         run: |
@@ -134,13 +201,36 @@ jobs:
         working-directory: openWRT
         run: ./scripts/feeds update -a && ./scripts/feeds install -a
 
-      - name: 使用ssh连接编译环境，限时15分钟，可在连接后输入命令 `touch /tmp/keepalive` 保活 (Connect to the build environment using ssh)
-        if: ${{inputs.ssh == true}}
-        uses: mxschmitt/action-tmate@v3
+      # diy.sh 里的 sed 跑在 feeds 之前，日志里会报 `sed: can't read feeds/luci/collections/luci/Makefile`，
+      # 也就是说主题替换从来没生效过。这里在 feeds 之后补一次。
+      - name: feeds 之后补做主题替换 (Apply theme patch after feeds)
+        working-directory: openWRT
+        run: |
+          if [ -f feeds/luci/collections/luci/Makefile ]; then
+            sed -i 's/luci-theme-bootstrap/luci-theme-argon/g' feeds/luci/collections/luci/Makefile
+            grep -n 'luci-theme' feeds/luci/collections/luci/Makefile || true
+          fi
 
+      # ---------------------------------------------------------------------
+      # 可选：SSH 调试
+      # ---------------------------------------------------------------------
+      # 需要先在 GitHub 账号里添加 SSH 公钥，否则 upterm 会因为拿不到公钥而启动失败。
+      # 如果你的网络封锁出站 22 端口（ssh -T git@github.com 也报 Connection closed），
+      # 把下面 upterm-server 那行取消注释，改走 wss://（443），然后用日志里的 ssh 命令连接。
+      - name: 使用ssh连接编译环境，限时15分钟 (Connect to the build environment using ssh)
+        if: ${{inputs.ssh == true}}
+        uses: owenthereal/action-upterm@v2
+        continue-on-error: true
+        timeout-minutes: 20
+        with:
+          limit-access-to-actor: true
+          wait-timeout-minutes: 15
+          # upterm-server: wss://uptermd.upterm.dev
+
+      # 勾了 SSH 时，把会话里生成/修改过的 .config 存档，方便事后对比
       - name: 启用ssh生成了.config后在编译前上传配置(Upload config before build)
         if: ${{inputs.ssh == true}}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: config-before-build
           path: |
@@ -148,10 +238,117 @@ jobs:
             openWRT/feeds.conf.default
           include-hidden-files: true
 
+      # 没勾 SSH 时，用仓库里的 .config 覆盖（勾了 SSH 则以会话里改过的为准）
       - name: 再次复制当前仓库的配置文件到 openWRT 仓库  (Copy current repo config to openWRT repo)
         if: ${{inputs.ssh == false}}
         run: cp -f .config openWRT/
 
+      # ---------------------------------------------------------------------
+      # mlx5 / eBPF / XDP 配置注入（核心三步）
+      # ---------------------------------------------------------------------
+      # 第 1 步：注入软件包
+      #   必须在 make defconfig 之前，defconfig 会补齐选中包依赖。
+      - name: 注入网卡/eBPF 包配置（defconfig 之前）
+        run: cat mlx5-xdp.config >> openWRT/.config
+
+      # 第 2 步：同步配置
+      #   原版没有这一步，导致 .config 与源码树不同步（日志里那行
+      #   "WARNING: your configuration is out of sync"），依赖包没启用 → no such package。
+      - name: 同步配置、补齐依赖 (Sync config and resolve dependencies)
+        working-directory: openWRT
+        run: make defconfig
+
+      # 第 3 步：注入内核选项
+      #   CONFIG_KERNEL_xxx 必须在 defconfig 之后，否则会被 defconfig 重写时丢掉。
+      #   直接写 CONFIG_XDP_SOCKETS=y 无效，OpenWrt 只认 CONFIG_KERNEL_ 前缀。
+      #   grep 要连 "# CONFIG_KERNEL_xxx is not set" 一起匹配，
+      #   否则 DEBUG_INFO_REDUCED 的那行会漏掉 → BTF 被内核 oldconfig 丢弃。
+      - name: 注入内核选项（defconfig 之后）
+        run: grep -E '^(# )?CONFIG_KERNEL_' mlx5-xdp.config >> openWRT/.config
+
+      # 第 4 步：按 branch 推导版本号，保证「标签 == 实际代码」
+      #   v25.12.2       → 25.12.2          + releases/25.12.2
+      #   openwrt-25.12  → 25.12 SNAPSHOT   + snapshots
+      #   master / main  → SNAPSHOT         + snapshots
+      # 官方 OpenWrt 的 version.mk 默认就是 SNAPSHOT + downloads.openwrt.org/snapshots，
+      # 这里显式写入是为了：tag 时得到正确版本号；分支时不被别处默认值带偏。
+      - name: 按 branch 写入版本号 (Derive version from ref)
+        run: |
+          BRANCH="${{ inputs.branch }}"
+          case "$BRANCH" in
+            v[0-9]*.[0-9]*.[0-9]*)
+              RAW="${BRANCH#v}"
+              CORE="${RAW%%-*}"
+              VER="$RAW"
+              REPO="https://downloads.openwrt.org/releases/${CORE}"
+              ;;
+            v[0-9]*.[0-9]*)
+              # 两段 tag（如 v25.12）也按 release 处理
+              VER="${BRANCH#v}"
+              REPO="https://downloads.openwrt.org/releases/${VER}"
+              ;;
+            openwrt-[0-9]*.[0-9]*)
+              VER="${BRANCH#openwrt-} SNAPSHOT"   # 25.12 SNAPSHOT
+              REPO="https://downloads.openwrt.org/snapshots"
+              ;;
+            *)
+              VER="SNAPSHOT"
+              REPO="https://downloads.openwrt.org/snapshots"
+              ;;
+          esac
+          CODE="$(git -C openWRT rev-parse --short HEAD 2>/dev/null || echo '')"
+          {
+            echo "CONFIG_VERSION_NUMBER=\"$VER\""
+            echo "CONFIG_VERSION_REPO=\"$REPO\""
+            echo "CONFIG_VERSION_DIST=\"OpenWrt\""
+            echo "CONFIG_VERSION_CODE=\"$CODE\""
+          } >> openWRT/.config
+          echo "ref     = $BRANCH"
+          echo "VERSION = $VER"
+          echo "REPO    = $REPO"
+          echo "CODE    = $CODE"
+
+      # 校验：确认注入没被丢弃（包不存在 / 依赖不满足时会静默消失）
+      - name: 校验配置注入结果
+        working-directory: openWRT
+        run: |
+          echo "--- 软件包 ---"
+          miss=0
+          for p in kmod-mlx5-core kmod-mlxfw ethtool lm-sensors pciutils \
+                   irqbalance bpftool-full libxdp xdp-loader xdp-filter xdpdump \
+                   tc-bpf kmod-sched-core kmod-sched-bpf kmod-xdp-sockets-diag \
+                   kmod-veth kmod-nft-queue kmod-nfnetlink-queue; do
+            if grep -q "^CONFIG_PACKAGE_$p=y" .config; then
+              echo "OK   $p"
+            else
+              echo "MISS $p"; miss=1
+            fi
+          done
+          echo "--- 构建开关 ---"
+          grep -q '^CONFIG_DEVEL=y' .config && echo "OK   DEVEL" || { echo "MISS DEVEL"; miss=1; }
+          grep -q '^CONFIG_BPF_TOOLCHAIN_HOST=y' .config && echo "OK   BPF_TOOLCHAIN_HOST" || { echo "MISS BPF_TOOLCHAIN_HOST"; miss=1; }
+          echo "--- 内核选项 ---"
+          grep -E '^CONFIG_KERNEL_(BPF_SYSCALL|BPF_JIT|BPF_JIT_ALWAYS_ON|CGROUP_BPF|BPF_EVENTS|XDP_SOCKETS|NET_CLS_BPF|NET_ACT_BPF|NET_SCH_INGRESS|DEBUG_INFO|DEBUG_INFO_BTF)=' .config || miss=1
+          # DEBUG_INFO_REDUCED 必须是关的，否则 BTF 会被内核丢弃
+          if grep -q '^CONFIG_KERNEL_DEBUG_INFO_REDUCED=y' .config; then
+            echo "!! DEBUG_INFO_REDUCED 仍是 y，BTF 会失效"; miss=1
+          else
+            echo "OK   DEBUG_INFO_REDUCED 未启用"
+          fi
+          echo "--- 版本号 ---"
+          if grep -q '^CONFIG_VERSION_NUMBER="' .config; then
+            grep '^CONFIG_VERSION_' .config
+          else
+            echo "MISS CONFIG_VERSION_NUMBER（镜像会显示 Snapshots）"; miss=1
+          fi
+          # 驱动是硬需求：没有 mlx5 就编不出能用的固件，直接失败
+          grep -q '^CONFIG_PACKAGE_kmod-mlx5-core=y' .config || { echo "!! 缺少 mlx5 驱动"; exit 1; }
+          exit $miss
+
+      # ---------------------------------------------------------------------
+      # 编译
+      # ---------------------------------------------------------------------
+      # 保留官方原版工作流的下载步骤；必须放在配置注入/defconfig 之后，否则新增包不会被下载
       - name: 多线程download (Download openWRT multithreading)
         working-directory: openWRT
         run: make download -j$(nproc)
@@ -166,8 +363,21 @@ jobs:
         working-directory: openWRT
         run: make -j1 V=s
 
+      # 编译后确认内核里真的有 XDP/BPF（这里是不带 KERNEL_ 前缀的真实内核符号）
+      - name: 确认内核已编入 XDP/BPF
+        if: always()
+        working-directory: openWRT
+        run: |
+          KCFG=$(ls build_dir/target-*/linux-*/linux-*/.config 2>/dev/null | head -1)
+          [ -n "$KCFG" ] || { echo "没有找到内核 .config（可能没编译到内核阶段）"; exit 0; }
+          grep -E '^CONFIG_(MLX5_CORE|BPF_SYSCALL|BPF_JIT|BPF_JIT_ALWAYS_ON|CGROUP_BPF|BPF_EVENTS|NET_CLS_BPF|NET_ACT_BPF|NET_SCH_INGRESS|XDP_SOCKETS|DEBUG_INFO|DEBUG_INFO_BTF)=' "$KCFG" || true
+          echo "--- 关键点检查 ---"
+          grep -q '^CONFIG_DEBUG_INFO_BTF=y' "$KCFG" && echo "OK   BTF 已编入" || echo "!! BTF 没编进去（检查 DEBUG_INFO_REDUCED 是否被关掉）"
+          grep -q '^CONFIG_DEBUG_INFO_REDUCED=y' "$KCFG" && echo "!! DEBUG_INFO_REDUCED=y，BTF 会被丢弃" || true
+
+      # 【改】upload-artifact@v4 → v6（v4/v5 都还是 node20）
       - name: 上传编译结果到 Artifact (Upload build result to Artifact)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: openWRT-build-result
           path: openWRT/bin/targets
